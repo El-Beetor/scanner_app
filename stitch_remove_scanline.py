@@ -133,6 +133,33 @@ def check_dpi_matches(image_path, img, dpi, profile, log=print, strict_width=Tru
             f"{expected}px — wrong DPI selected?")
 
 
+def resolve_output_path(output, image1, log=print):
+    """Turn the requested output into a path OpenCV can write, or fail now instead
+    of after the whole stitch has run. OpenCV picks the file format from the
+    extension and raises when there is none or it has no writer for it.
+
+    ~ is expanded and surrounding spaces dropped; a folder gets
+    '<scan 1 name>_stitched.png' inside it; a name without an extension gets .png."""
+    out = os.path.expanduser(str(output).strip())
+    if not out:
+        raise PipelineError("no output file given")
+    if os.path.isdir(out) or out.endswith(os.sep):
+        name = os.path.splitext(os.path.basename(image1))[0] + "_stitched.png"
+        out = os.path.join(out, name)
+        log(f"  output is a folder — saving as {name} inside it")
+    elif os.path.splitext(out)[1] in ("", "."):
+        out = out.rstrip(".") + ".png"
+        log(f"  output had no file extension — saving as {os.path.basename(out)}")
+    if not cv2.haveImageWriter(out):
+        raise PipelineError(
+            f"can't save {os.path.splitext(out)[1]} files — end the output name in .png "
+            "(lossless, recommended), .tif or .jpg")
+    folder = os.path.dirname(os.path.abspath(out))
+    if not os.path.isdir(folder):
+        raise PipelineError(f"the output folder does not exist: {folder}")
+    return out
+
+
 LINE_MIN_OVERLAP = 0.5   # a re-detected line must overlap the saved one by at least this fraction
 
 
@@ -478,11 +505,15 @@ def run_pipeline(image1, image2, output, dpi=None, vertical_offset=None, feather
     """
     Stitch image2's clean columns over image1's artifact line and write `output`.
 
+    output:          file to write; a folder or a name without an extension is
+                     accepted (see resolve_output_path) — the result's "output"
+                     says where it was actually saved
     dpi:             profile to use (int/str); read from image1's header if None
     vertical_offset: override the profile's saved sensor offset (px)
     log:             callable receiving one status line at a time
     Returns a dict describing what was used. Raises PipelineError on failure.
     """
+    output = resolve_output_path(output, image1, log)
     img1 = load_image(image1)
     cfg = load_config(config_path)
     dpi = resolve_dpi(dpi, image1, log)
@@ -568,9 +599,13 @@ def run_pipeline(image1, image2, output, dpi=None, vertical_offset=None, feather
     _log("Blending with feather...")
     result = feather_patch(img1_corrected, warped2_toned, x_start, x_end, feather=feather)
 
-    if not cv2.imwrite(output, result):
-        raise PipelineError(f"could not write {output} — does the folder exist, and is the "
-                            "extension one OpenCV can write (.png/.jpg/.tif)?")
+    try:
+        written = cv2.imwrite(output, result)
+    except cv2.error as e:                          # never show a raw OpenCV trace
+        raise PipelineError(f"could not write {output}: {getattr(e, 'err', None) or e}") from e
+    if not written:                                 # folder and extension were checked up front
+        raise PipelineError(f"could not write {output} — is the disk full, or the folder "
+                            "read-only?")
     _log(f"Saved result: {output}")
 
     if debug:

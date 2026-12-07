@@ -64,7 +64,7 @@ artifacts on top of the scanner's JPEG.
 
 | Flag | Default | Description |
 |---|---|---|
-| `-o, --output` | `stitched_result.png` | Output path |
+| `-o, --output` | `stitched_result.png` | Output file: `.png` (lossless), `.tif` or `.jpg`. A name without an extension gets `.png`; a folder gets `<scan1>_stitched.png` inside it. Checked before the stitch runs |
 | `--dpi N` | from file header | Which calibration profile to use. An explicit value wins over a wrong header (edited files often say 72dpi); the scan's pixel width must match the profile either way |
 | `--rotate-deg {0,180}` | `0` | `180` for the legacy flip-the-page method |
 | `--feather N` | `40` | Blend ramp width in px on each side of the patch |

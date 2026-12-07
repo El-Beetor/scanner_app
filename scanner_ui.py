@@ -260,6 +260,7 @@ class App(TkinterDnD.Tk):
                 self.bar["value"] = 0
                 self.run_btn.config(state="normal")
             if done and path:
+                self.out_var.set(path)              # the file actually written (may have gained .png)
                 if warnings:
                     # Each pipeline line replaces the status text, so warnings would
                     # otherwise be gone by the time the run finishes.
