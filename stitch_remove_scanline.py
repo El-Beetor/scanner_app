@@ -47,6 +47,7 @@ import json
 import os
 import struct
 import sys
+import zlib
 import cv2
 import numpy as np
 
@@ -171,6 +172,67 @@ def resolve_output_path(output, image1, log=print):
     if not os.path.isdir(folder):
         raise PipelineError(f"the output folder does not exist: {folder}")
     return out
+
+
+def _png_phys_chunk(dpi):
+    """A PNG pHYs chunk recording `dpi` (PNG stores pixels per metre)."""
+    ppm = int(round(dpi / 0.0254))
+    body = b"pHYs" + struct.pack(">IIB", ppm, ppm, 1)
+    return struct.pack(">I", 9) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def _split_for_dpi(ext, data, dpi):
+    """Return (head, rest): the encoded file as two pieces whose concatenation
+    carries `dpi`. `rest` is a zero-copy view of `data` (up to ~170MB at 1200dpi)."""
+    if ext == ".png" and data[12:16] == b"IHDR":
+        end_ihdr = 8 + 12 + struct.unpack(">I", data[8:12])[0]
+        pos = end_ihdr                               # leave a pHYs the encoder wrote alone
+        while pos + 8 <= len(data) and data[pos + 4:pos + 8] not in (b"IDAT", b"pHYs"):
+            pos += 12 + struct.unpack(">I", data[pos:pos + 4])[0]
+        if data[pos + 4:pos + 8] == b"pHYs":
+            return b"", data
+        return bytes(data[:end_ihdr]) + _png_phys_chunk(dpi), data[end_ihdr:]
+    if ext in (".jpg", ".jpeg") and data[6:11] == b"JFIF\x00" and dpi <= 0xFFFF:
+        head = bytearray(data[:18])
+        head[13] = 1                                 # density unit: dots per inch
+        head[14:18] = struct.pack(">HH", dpi, dpi)
+        return bytes(head), data[18:]
+    return b"", data                                 # TIFF: set via the encoder params
+
+
+def write_image(path, img, dpi=None):
+    """Save img to path (format from the extension) with its DPI recorded, so
+    other apps show the real print size instead of assuming 72dpi — OpenCV's
+    imwrite stores no resolution at all.
+
+    The file is written under a temporary name and renamed into place, so a
+    failed save never leaves a half-written file where an existing one was."""
+    ext = os.path.splitext(path)[1].lower()
+    params = []
+    if dpi and ext in (".tif", ".tiff"):
+        params = [cv2.IMWRITE_TIFF_RESUNIT, 2,
+                  cv2.IMWRITE_TIFF_XDPI, int(dpi), cv2.IMWRITE_TIFF_YDPI, int(dpi)]
+    try:
+        ok, buf = cv2.imencode(ext, img, params)
+    except cv2.error as e:                          # never show a raw OpenCV trace
+        raise PipelineError(f"could not save {path}: {getattr(e, 'err', None) or e}") from e
+    if not ok:
+        raise PipelineError(f"could not encode the result as {ext}")
+    data = memoryview(buf.reshape(-1))
+    head, rest = _split_for_dpi(ext, data, int(dpi)) if dpi else (b"", data)
+    tmp = f"{path}.{os.getpid()}.partial"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(head)
+            f.write(rest)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise PipelineError(f"could not write {path}: {e.strerror or e} — is the disk full, or "
+                            "the folder read-only?") from e
 
 
 LINE_MIN_OVERLAP = 0.5   # a re-detected line must overlap the saved one by at least this fraction
@@ -613,13 +675,11 @@ def run_pipeline(image1, image2, output, dpi=None, vertical_offset=None, feather
     result = feather_patch(img1_corrected, warped2_toned, x_start, x_end, feather=feather)
 
     try:
-        written = cv2.imwrite(output, result)
-    except cv2.error as e:                          # never show a raw OpenCV trace
-        raise PipelineError(f"could not write {output}: {getattr(e, 'err', None) or e}") from e
-    if not written:                                 # folder and extension were checked up front
-        raise PipelineError(f"could not write {output} — is the disk full, or the folder "
-                            "read-only?")
-    _log(f"Saved result: {output}")
+        out_dpi = int(float(dpi))
+    except ValueError:
+        out_dpi = None                              # a profile not named after its DPI
+    write_image(output, result, out_dpi)
+    _log(f"Saved result: {output}" + (f" ({out_dpi}dpi)" if out_dpi else ""))
 
     if debug:
         out_dir = os.path.dirname(os.path.abspath(output))

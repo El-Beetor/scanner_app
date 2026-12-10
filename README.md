@@ -66,7 +66,9 @@ JPEG, the resolution tag in a TIFF or PNG), click Run. The
 output name defaults to `<scan1>_stitched.png` next to scan 1.
 
 Output is PNG by default — lossless, so the stitch adds no compression
-artifacts on top of the scanner's JPEG.
+artifacts on top of the scanner's JPEG. The scan's DPI is stored in the file
+(PNG, TIFF or JPEG), so Photoshop, Preview and print dialogs show the page's
+real size instead of assuming 72dpi.
 
 | Flag | Default | Description |
 |---|---|---|
