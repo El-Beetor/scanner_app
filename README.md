@@ -142,6 +142,10 @@ baseline (`cmp`).
   profile default step is used then (and there is little to misalign).
 - A bound book's page flexes when moved: the seam check may then show a
   residual that varies down the page.
+- On some days a scan measures 0.15-0.3px lower as scan 2 than as scan 1,
+  as if the sensor halves differed by slightly more than a shift (a tiny
+  scale or angle). The seam is not affected: scan 1's step and the patch
+  position are measured beside scan 1's line.
 - Memory: about 2.8 GB peak for a 1200dpi letter-size pair (143 MP), 0.7 GB at 600dpi.
 
 ## License

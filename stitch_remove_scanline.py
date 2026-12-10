@@ -478,10 +478,11 @@ def _robust(values, scale):
 def measure_seam(base, warped, line1, line2, H, scale=1.0):
     """
     Measure, one inch of rows at a time, how far aligned scan 2 (`warped`) sits
-    from scan 1 (`base`) — rows lower and columns further right — in three
-    column bands: the two blend zones either side of scan 1's line (`line1`),
-    and a band beyond scan 2's own line (`line2`, in scan 2's frame, mapped
-    through H) on the far side.
+    from scan 1 (`base`) — rows lower and columns further right — in column
+    bands: the two blend zones either side of scan 1's line (`line1`), a band
+    beyond scan 2's own line (`line2`, in scan 2's frame, mapped through H) on
+    the far side, and — when the gap between the lines is wider than a band —
+    one beside scan 2's line in the gap.
 
     Adjacent bands are separated by one artifact line, so they see the page
     through the same sensor halves except for that one scan's: their difference
@@ -547,16 +548,20 @@ def measure_seam(base, warped, line1, line2, H, scale=1.0):
         if not near.any():
             continue
         b0, b1 = int(np.floor(mapped[near, 0].min())), int(np.ceil(mapped[near, 0].max()))
-        if b1 < a0:                    # scan 2's line left of scan 1's: far | zl | zr
+        # Each scan's step comes from the two bands right beside its own line: bands
+        # further apart would also pick up any drift of the alignment across the gap.
+        if b1 < a0:                    # scan 2's line left of scan 1's: far | (gap) | zl | zr
             far = band_shift(b0 - m - bw, b0 - m, y0)
             zl = band_shift(max(b1 + 1 + m, a0 - bw), a0 - m, y0)
             zr = band_shift(a1 + 1 + m, a1 + 1 + bw, y0)
-            left2, right2 = far, zl    # the bands either side of scan 2's line
-        elif b0 > a1:                  # right of it: zl | zr | far
+            wide = (a0 - m) - (b1 + 1 + m) > bw            # zl is not beside scan 2's line
+            left2, right2 = far, (band_shift(b1 + 1 + m, b1 + 1 + m + bw, y0) if wide else zl)
+        elif b0 > a1:                  # right of it: zl | zr | (gap) | far
             zl = band_shift(a0 - bw, a0 - m, y0)
             zr = band_shift(a1 + 1 + m, min(b0 - m, a1 + 1 + bw), y0)
             far = band_shift(b1 + 1 + m, b1 + 1 + m + bw, y0)
-            left2, right2 = zr, far
+            wide = (b0 - m) - (a1 + 1 + m) > bw            # zr is not beside scan 2's line
+            left2, right2 = (band_shift(b0 - m - bw, b0 - m, y0) if wide else zr), far
         else:                          # lines overlap here: nothing to compare
             continue
         for k, sfx in ((0, ""), (1, "_x")):        # rows, then columns
