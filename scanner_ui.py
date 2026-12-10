@@ -27,6 +27,7 @@ ACCENT      = "#0A84FF"
 TEXT        = "#F2F2F7"
 SUBTEXT     = "#8E8E93"
 DROP_BG     = "#232325"
+PRESSED     = "#48484A"
 THUMB_W     = 280
 THUMB_H     = 370
 STEP_LIMIT  = 100       # px; a forced step beyond this is surely a typo
@@ -46,6 +47,72 @@ def parse_step(text):
     if abs(value) > STEP_LIMIT:
         raise ValueError(f"{value:+d}px is far beyond any sensor step (up to about \u00b112px)")
     return value
+
+
+# ── Flat button ───────────────────────────────────────────────────────────────
+class FlatButton(tk.Label):
+    """A button drawn as a label. macOS draws tk.Button natively and ignores its
+    background colour but not its text colour, which left white text on a pale
+    button (Run) or no visible text at all (…). Click, hover and press colours,
+    a disabled look, and Tab + Space/Return like a normal button."""
+
+    def __init__(self, parent, text, command, bg, fg, hover, press, font,
+                 padx=10, pady=4):
+        super().__init__(parent, text=text, bg=bg, fg=fg, font=font, padx=padx, pady=pady,
+                         cursor="hand2", takefocus=1, disabledforeground=SUBTEXT,
+                         highlightthickness=2, highlightbackground=parent["bg"],
+                         highlightcolor=TEXT)      # keyboard focus ring (Tab)
+        self._colours = {"normal": bg, "hover": hover, "press": press, "disabled": BORDER}
+        self._command = command
+        self._pressed = False
+        self._inside = False
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<space>", lambda e: self.invoke())
+        self.bind("<Return>", lambda e: self.invoke())
+
+    def _enabled(self):
+        return str(self.cget("state")) != "disabled"
+
+    def _paint(self):
+        if not self._enabled():
+            look = "disabled"
+        elif self._pressed and self._inside:
+            look = "press"
+        else:
+            look = "hover" if self._inside else "normal"
+        super().configure(bg=self._colours[look])
+
+    def configure(self, cnf=None, **kw):
+        result = super().configure(cnf, **kw)
+        if "state" in kw or (isinstance(cnf, dict) and "state" in cnf):
+            self._pressed = False
+            self._paint()
+        return result
+
+    config = configure
+
+    def _hover(self, inside):
+        self._inside = inside
+        self._paint()
+
+    def _press(self, event):
+        if self._enabled():
+            self._pressed = True
+            self._paint()
+
+    def _release(self, event):
+        was_pressed, self._pressed = self._pressed, False
+        self._inside = 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height()
+        self._paint()
+        if was_pressed and self._inside:
+            self.invoke()
+
+    def invoke(self):
+        if self._enabled():
+            self._command()
 
 
 # ── Drop zone ─────────────────────────────────────────────────────────────────
@@ -68,10 +135,8 @@ class DropZone(tk.Frame):
                             font=("Helvetica", 11))
         self.sub.pack(pady=(2, 0))
 
-        tk.Button(self, text="Browse…", bg=PANEL, fg=ACCENT,
-                  font=("Helvetica", 11), bd=0, cursor="hand2",
-                  activebackground=PANEL, activeforeground=ACCENT,
-                  command=self._browse).pack(pady=(4, 14))
+        FlatButton(self, "Browse…", self._browse, bg=PANEL, fg=ACCENT, hover=BORDER,
+                   press=PRESSED, font=("Helvetica", 11)).pack(pady=(4, 14))
 
         self._placeholder()
 
@@ -224,16 +289,13 @@ class App(TkinterDnD.Tk):
         tk.Entry(opts, textvariable=self.out_var, bg=PANEL, fg=TEXT,
                  insertbackground=TEXT, font=("Helvetica", 12),
                  relief="flat", width=22).grid(row=0, column=5, padx=(6, 4))
-        tk.Button(opts, text="…", bg=PANEL, fg=TEXT, bd=0, cursor="hand2",
-                  font=("Helvetica", 12),
-                  command=self._pick_out).grid(row=0, column=6)
+        FlatButton(opts, "…", self._pick_out, bg=PANEL, fg=TEXT, hover=BORDER,
+                   press=PRESSED, font=("Helvetica", 12), padx=8, pady=1).grid(row=0, column=6)
 
         # Run button
-        self.run_btn = tk.Button(self, text="Run", bg=ACCENT, fg="white",
-                                 font=("Helvetica", 15, "bold"), relief="flat",
-                                 padx=48, pady=12, cursor="hand2",
-                                 activebackground="#0071E3", activeforeground="white",
-                                 command=self._run)
+        self.run_btn = FlatButton(self, "Run", self._run, bg=ACCENT, fg="white",
+                                  hover="#0071E3", press="#0060C0",
+                                  font=("Helvetica", 15, "bold"), padx=60, pady=11)
         self.run_btn.pack(pady=(0, 18))
 
         # Status + progress
