@@ -29,6 +29,23 @@ SUBTEXT     = "#8E8E93"
 DROP_BG     = "#232325"
 THUMB_W     = 280
 THUMB_H     = 370
+STEP_LIMIT  = 100       # px; a forced step beyond this is surely a typo
+
+
+def parse_step(text):
+    """The Step box: "Auto" (or empty) measures each scan's step -> None; a
+    whole number of pixels (+7, -3, 0) forces it for both scans -> int.
+    Raises ValueError for anything else."""
+    t = text.strip()
+    if t.lower() in ("", "auto"):
+        return None
+    try:
+        value = int(t.replace("px", "").strip())
+    except ValueError:
+        raise ValueError(f"\u201c{t}\u201d is not a whole number of pixels") from None
+    if abs(value) > STEP_LIMIT:
+        raise ValueError(f"{value:+d}px is far beyond any sensor step (up to about \u00b112px)")
+    return value
 
 
 # ── Drop zone ─────────────────────────────────────────────────────────────────
@@ -156,6 +173,7 @@ class App(TkinterDnD.Tk):
         self.title("Scanner Line Fix")
         self.configure(bg=BG)
         self._replace_ok = None          # an existing file the save panel already confirmed
+        self._step_used = None           # Step box text a run has used (a forced step)
         self.resizable(False, False)
         self._build()
         self.update_idletasks()
@@ -191,17 +209,24 @@ class App(TkinterDnD.Tk):
         self.dpi_var = tk.StringVar(value=dpi_choices[0])
         self.dpi_box = ttk.Combobox(opts, textvariable=self.dpi_var, values=dpi_choices,
                                     width=7, state="readonly")
-        self.dpi_box.grid(row=0, column=1, padx=(6, 28), sticky="w")
+        self.dpi_box.grid(row=0, column=1, padx=(6, 18), sticky="w")
+
+        # Vertical sensor step: measured per scan (Auto), or forced for both scans
+        tk.Label(opts, text="Step:", bg=BG, fg=TEXT,
+                 font=("Helvetica", 12)).grid(row=0, column=2, sticky="w")
+        self.step_var = tk.StringVar(value="Auto")
+        ttk.Combobox(opts, textvariable=self.step_var, values=["Auto"],
+                     width=6).grid(row=0, column=3, padx=(6, 18), sticky="w")
 
         tk.Label(opts, text="Output:", bg=BG, fg=TEXT,
-                 font=("Helvetica", 12)).grid(row=0, column=2, sticky="w")
+                 font=("Helvetica", 12)).grid(row=0, column=4, sticky="w")
         self.out_var = tk.StringVar(value="stitched_result.png")
         tk.Entry(opts, textvariable=self.out_var, bg=PANEL, fg=TEXT,
                  insertbackground=TEXT, font=("Helvetica", 12),
-                 relief="flat", width=32).grid(row=0, column=3, padx=(6, 4))
+                 relief="flat", width=22).grid(row=0, column=5, padx=(6, 4))
         tk.Button(opts, text="…", bg=PANEL, fg=TEXT, bd=0, cursor="hand2",
                   font=("Helvetica", 12),
-                  command=self._pick_out).grid(row=0, column=4)
+                  command=self._pick_out).grid(row=0, column=6)
 
         # Run button
         self.run_btn = tk.Button(self, text="Run", bg=ACCENT, fg="white",
@@ -226,9 +251,19 @@ class App(TkinterDnD.Tk):
         self.out_var.set(pipeline.next_free_path(default_out))   # never an existing file
         self._select_dpi_for(path)
         self._check_pair_dpi()
+        self._reset_step()
 
     def _on_img2(self, path):
         self._check_pair_dpi()
+        self._reset_step()
+
+    def _reset_step(self):
+        """The step differs from scan to scan, so a forced step is for one pair:
+        once a run has used it, a new scan sets the box back to Auto. A value
+        typed since then (or before any run) is kept."""
+        if self._step_used is not None and self.step_var.get() == self._step_used:
+            self.step_var.set("Auto")
+        self._step_used = None
 
     def _check_pair_dpi(self):
         """Warn when the two dropped scans disagree on DPI, whichever was dropped last."""
@@ -271,6 +306,12 @@ class App(TkinterDnD.Tk):
                                    "Drop both Scan 1 and Scan 2 before running.")
             return
         try:
+            step = parse_step(self.step_var.get())
+        except ValueError as e:
+            messagebox.showerror("Step", f"{e}.\n\nUse Auto to measure each scan's step, or a "
+                                         "whole number of pixels (e.g. +7) to force it for both scans.")
+            return
+        try:
             output = pipeline.resolve_output_path(self.out_var.get(), self.z1.path,
                                                   log=lambda msg: None)
         except pipeline.PipelineError as e:
@@ -290,18 +331,20 @@ class App(TkinterDnD.Tk):
                 else:
                     output = pipeline.next_free_path(output)
         self.out_var.set(output)
+        self._step_used = None if step is None else self.step_var.get()
         self.run_btn.config(state="disabled")
         self.bar.start(10)
         threading.Thread(target=self._pipeline,
                          args=(self.z1.path, self.z2.path, output,
-                               self.dpi_var.get(), overwrite),
+                               self.dpi_var.get(), overwrite, step),
                          daemon=True).start()
 
     # ── Pipeline (runs in background thread) ─────────────────────────────────
-    def _pipeline(self, img1_path, img2_path, output, dpi_str, overwrite):
+    def _pipeline(self, img1_path, img2_path, output, dpi_str, overwrite, step=None):
         try:
             info = pipeline.run_pipeline(img1_path, img2_path, output, dpi=dpi_str,
-                                         overwrite=overwrite, log=self._log)
+                                         vertical_offset=step, overwrite=overwrite,
+                                         log=self._log)
             steps = (f"step: scan 1 {info['vertical_offset']:+d}px, "
                      f"scan 2 {info['vertical_offset_scan2']:+d}px")
             seam = info.get("seam_check")

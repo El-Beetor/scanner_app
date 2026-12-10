@@ -64,7 +64,10 @@ python3 scanner_ui.py
 Drop the two scans, check the DPI it picked up from the file (JFIF or EXIF in a
 JPEG, the resolution tag in a TIFF or PNG), click Run. The
 output name defaults to `<scan1>_stitched.png` next to scan 1 (`_2`, `_3`, ...
-if that is taken).
+if that is taken). **Step** is the vertical sensor step: leave it on Auto to
+measure it for each scan, or type a whole number of pixels (e.g. `+7`) to force
+it for both scans, like `--vertical-offset`. After a run with a forced step,
+dropping a new scan sets it back to Auto.
 
 An existing file is never replaced silently: the app asks **Keep Both** (save
 the new stitch as `name_2.png`) or **Replace**; the command line keeps the old
