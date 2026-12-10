@@ -18,6 +18,11 @@ Keep the page square to the bed. The old flip-the-page-180° method still works
 with `--rotate-deg 180`, but the sideways shift keeps lighting and geometry
 identical between the two scans and aligns far better.
 
+Save as TIFF (24-bit colour) if your scanner software offers it: a JPEG has
+already discarded fine detail and half the colour resolution before the stitch
+sees it, and a lossless output can't bring that back. JPEG, TIFF and PNG scans
+are all accepted; 48-bit TIFFs are read as 8 bits per channel.
+
 ## Install
 
 ```bash
@@ -56,7 +61,8 @@ GUI (drag-and-drop):
 python3 scanner_ui.py
 ```
 
-Drop the two scans, check the DPI it picked up from the file, click Run. The
+Drop the two scans, check the DPI it picked up from the file (JFIF or EXIF in a
+JPEG, the resolution tag in a TIFF or PNG), click Run. The
 output name defaults to `<scan1>_stitched.png` next to scan 1.
 
 Output is PNG by default — lossless, so the stitch adds no compression

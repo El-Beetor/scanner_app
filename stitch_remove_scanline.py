@@ -26,7 +26,7 @@ Usage:
     # optionally set the fallback vertical offset by hand
     python3 stitch_remove_scanline.py blank.jpg --calibrate --dpi 600 --vertical-offset 5
 
-    # Normal use (DPI is read from the file's JFIF header, or pass --dpi)
+    # Normal use (DPI is read from the file header — JPEG, TIFF or PNG — or pass --dpi)
     python3 stitch_remove_scanline.py scan1.jpg scan2.jpg -o result.png
 
     Optional flags:
@@ -45,6 +45,7 @@ Usage:
 import argparse
 import json
 import os
+import struct
 import sys
 import cv2
 import numpy as np
@@ -65,17 +66,29 @@ def load_image(path):
     return img
 
 
-def read_exif_dpi(path):
-    """Return DPI from the JFIF header as an int, or None if unavailable."""
+def read_header_dpi(path):
+    """The DPI stored in the file's header as an int, or None if there is none.
+
+    JPEG: the JFIF density (what Epson Scan 2 writes), else the EXIF resolution.
+    TIFF and PNG: their resolution tags. Only the header is parsed, never the
+    pixels. Pillow's format classes are used directly because Image.open()
+    refuses files over ~179 megapixels (a 1600dpi letter scan) before reading
+    anything."""
     try:
-        import struct
         with open(path, "rb") as f:
-            data = f.read(65536)
-        if data[6:10] == b"JFIF":
-            units = data[13]
-            x_density = struct.unpack(">H", data[14:16])[0]
-            if units in (1, 2) and x_density > 0:
-                return x_density if units == 1 else round(x_density * 2.54)
+            magic = f.read(8)
+        if magic[:3] == b"\xff\xd8\xff":
+            from PIL.JpegImagePlugin import JpegImageFile as Format
+        elif magic[:4] in (b"II*\x00", b"MM\x00*"):
+            from PIL.TiffImagePlugin import TiffImageFile as Format
+        elif magic == b"\x89PNG\r\n\x1a\n":
+            from PIL.PngImagePlugin import PngImageFile as Format
+        else:
+            return None
+        with Format(path) as im:
+            dpi = im.info.get("dpi")
+        if dpi and dpi[0] >= 10:          # a TIFF without the tag reports 1dpi
+            return int(round(float(dpi[0])))
     except Exception:
         pass
     return None
@@ -102,7 +115,7 @@ def resolve_dpi(dpi, image_path, log=print):
     """Return the DPI profile name to use: the explicit value, else the file's header."""
     if dpi:
         return str(dpi)
-    found = read_exif_dpi(image_path)
+    found = read_header_dpi(image_path)
     if found:
         log(f"  DPI from file header: {found}")
         return str(found)
@@ -119,7 +132,7 @@ def check_dpi_matches(image_path, img, dpi, profile, log=print, strict_width=Tru
     so a mismatch is logged, and is fatal only when there is no width to check.
     calibrate() passes strict_width=False since it is what establishes the width."""
     name = os.path.basename(image_path)
-    hdr = read_exif_dpi(image_path)
+    hdr = read_header_dpi(image_path)
     expected = profile.get("image_width")
     if hdr and str(hdr) != str(dpi):
         if strict_width and not expected:

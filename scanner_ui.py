@@ -192,15 +192,15 @@ class App(TkinterDnD.Tk):
         """Warn when the two dropped scans disagree on DPI, whichever was dropped last."""
         if not (self.z1.path and self.z2.path):
             return
-        d1 = pipeline.read_exif_dpi(self.z1.path)
-        d2 = pipeline.read_exif_dpi(self.z2.path)
+        d1 = pipeline.read_header_dpi(self.z1.path)
+        d2 = pipeline.read_header_dpi(self.z2.path)
         if d1 and d2 and d1 != d2:
             self._set_status(f"⚠ Scan 1 is {d1}dpi but Scan 2 is {d2}dpi — rescan at the same DPI")
 
     def _select_dpi_for(self, path):
         """Select the DPI profile matching the file's header; list it (with a warning)
         if there is no calibration for it yet."""
-        dpi = pipeline.read_exif_dpi(path)
+        dpi = pipeline.read_header_dpi(path)
         if not dpi:
             self._set_status("Could not read DPI from file — check the DPI dropdown")
             return
