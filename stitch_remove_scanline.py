@@ -48,6 +48,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 import zlib
@@ -199,58 +200,78 @@ def _png_phys_chunk(dpi):
     return struct.pack(">I", 9) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
 
 
-def _split_for_dpi(ext, data, dpi):
-    """Return (head, rest): the encoded file as two pieces whose concatenation
-    carries `dpi`. `rest` is a zero-copy view of `data` (up to ~170MB at 1200dpi)."""
-    if ext == ".png" and data[12:16] == b"IHDR":
-        end_ihdr = 8 + 12 + struct.unpack(">I", data[8:12])[0]
-        pos = end_ihdr                               # leave a pHYs the encoder wrote alone
-        while pos + 8 <= len(data) and data[pos + 4:pos + 8] not in (b"IDAT", b"pHYs"):
-            pos += 12 + struct.unpack(">I", data[pos:pos + 4])[0]
-        if data[pos + 4:pos + 8] == b"pHYs":
-            return b"", data
-        return bytes(data[:end_ihdr]) + _png_phys_chunk(dpi), data[end_ihdr:]
-    if ext in (".jpg", ".jpeg") and data[6:11] == b"JFIF\x00" and dpi <= 0xFFFF:
-        head = bytearray(data[:18])
-        head[13] = 1                                 # density unit: dots per inch
-        head[14:18] = struct.pack(">HH", dpi, dpi)
-        return bytes(head), data[18:]
-    return b"", data                                 # TIFF: set via the encoder params
+def _png_copy_with_dpi(src, dst, dpi):
+    """Copy PNG `src` to `dst`, adding a pHYs chunk before the image data unless
+    the encoder wrote one. Streamed: a 1200dpi PNG is ~170MB."""
+    with open(src, "rb") as f, open(dst, "wb") as g:
+        head = f.read(8 + 25)                        # signature + IHDR
+        if head[12:16] != b"IHDR":
+            raise OSError(f"unexpected PNG layout in {src}")
+        g.write(head)
+        have_phys = False
+        while True:                                  # ancillary chunks before IDAT
+            hdr = f.read(8)
+            n, kind = struct.unpack(">I4s", hdr)
+            if kind == b"IDAT":
+                break
+            have_phys |= kind == b"pHYs"
+            g.write(hdr + f.read(n + 4))
+        if not have_phys:
+            g.write(_png_phys_chunk(dpi))
+        g.write(hdr)
+        shutil.copyfileobj(f, g, 1 << 20)
+
+
+def _jpeg_set_dpi(path, dpi):
+    """Set the JFIF density of the JPEG at `path` in place."""
+    with open(path, "r+b") as f:
+        head = f.read(18)
+        if head[6:11] == b"JFIF\x00" and dpi <= 0xFFFF:
+            f.seek(13)
+            f.write(bytes([1]) + struct.pack(">HH", dpi, dpi))   # dots per inch
 
 
 def write_image(path, img, dpi=None):
     """Save img to path (format from the extension) with its DPI recorded, so
-    other apps show the real print size instead of assuming 72dpi — OpenCV's
-    imwrite stores no resolution at all.
+    other apps show the real print size instead of assuming 72dpi — OpenCV
+    stores no resolution in PNG or JPEG.
 
-    The file is written under a temporary name and renamed into place, so a
-    failed save never leaves a half-written file where an existing one was."""
-    ext = os.path.splitext(path)[1].lower()
+    OpenCV streams the file to a temporary name (encoding in memory would cost
+    another ~0.5GB at 1200dpi); the DPI is then added and the file renamed into
+    place, so a failed save never leaves a half-written file where an existing
+    one was."""
+    root, ext = os.path.splitext(path)
+    kind = ext.lower()
     params = []
-    if dpi and ext in (".tif", ".tiff"):
+    if dpi and kind in (".tif", ".tiff"):
         params = [cv2.IMWRITE_TIFF_RESUNIT, 2,
                   cv2.IMWRITE_TIFF_XDPI, int(dpi), cv2.IMWRITE_TIFF_YDPI, int(dpi)]
+    tmp = f"{root}.partial-{os.getpid()}{ext}"       # imwrite picks the format by extension
+    tmp2 = f"{root}.partial-{os.getpid()}-dpi{ext}"
     try:
-        ok, buf = cv2.imencode(ext, img, params)
-    except cv2.error as e:                          # never show a raw OpenCV trace
-        raise PipelineError(f"could not save {path}: {getattr(e, 'err', None) or e}") from e
-    if not ok:
-        raise PipelineError(f"could not encode the result as {ext}")
-    data = memoryview(buf.reshape(-1))
-    head, rest = _split_for_dpi(ext, data, int(dpi)) if dpi else (b"", data)
-    tmp = f"{path}.{os.getpid()}.partial"
-    try:
-        with open(tmp, "wb") as f:
-            f.write(head)
-            f.write(rest)
-        os.replace(tmp, path)
-    except OSError as e:
         try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise PipelineError(f"could not write {path}: {e.strerror or e} — is the disk full, or "
-                            "the folder read-only?") from e
+            ok = cv2.imwrite(tmp, img, params)
+        except cv2.error as e:                      # never show a raw OpenCV trace
+            raise PipelineError(f"could not save {path}: {getattr(e, 'err', None) or e}") from e
+        if not ok:
+            raise OSError("the encoder could not write the file")
+        if dpi and kind == ".png":
+            _png_copy_with_dpi(tmp, tmp2, int(dpi))
+            os.replace(tmp2, path)
+        else:
+            if dpi and kind in (".jpg", ".jpeg"):
+                _jpeg_set_dpi(tmp, int(dpi))
+            os.replace(tmp, path)
+    except OSError as e:
+        raise PipelineError(f"could not write {path} ({getattr(e, 'strerror', None) or e}) — is "
+                            "the disk full, or the folder read-only?") from e
+    finally:
+        for t in (tmp, tmp2):
+            if os.path.exists(t):
+                try:
+                    os.remove(t)
+                except OSError:
+                    pass
 
 
 LINE_MIN_OVERLAP = 0.5   # a re-detected line must overlap the saved one by at least this fraction
