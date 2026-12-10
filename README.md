@@ -81,7 +81,7 @@ real size instead of assuming 72dpi.
 | `--dpi N` | from file header | Which calibration profile to use. An explicit value wins over a wrong header (edited files often say 72dpi); the scan's pixel width must match the profile either way |
 | `--rotate-deg {0,180}` | `0` | `180` for the legacy flip-the-page method |
 | `--feather N` | `40` | Blend ramp width in px on each side of the patch |
-| `--vertical-offset N` | measured | Force the sensor-step correction for both scans instead of measuring it (`0` = none); the seam check still reports the result |
+| `--vertical-offset N` | measured | Force the vertical sensor-step correction for both scans instead of measuring it (`0` = none); the horizontal step is still measured, and the seam check still reports the result |
 | `--calibrate` | | Detect the line on `scan1` and save the profile for this DPI, then exit |
 | `--force` | | With `--calibrate`: accept a detected line far from the saved one |
 | `--debug` | | Save `debug_01…05_{full,seam}.jpg` next to the output, one per pipeline step |
@@ -89,25 +89,28 @@ real size instead of assuming 72dpi.
 
 ## What it does
 
-1. **Vertical sensor step.** The scanner's left and right sensor halves are
-   vertically out of register at the artifact column: everything to the right
-   sits a few rows lower (or higher). This is *not* a constant — +4 to +8px at
-   600dpi and -10 to +12px at 1200dpi so far, varying from scan to scan — so
-   every scan is measured and corrected with a whole-row shift (no
-   resampling). The first estimate comes from each scan alone (or the
-   profile default). The real measurement comes after alignment, where the
-   two scans overlap: next to each artifact line, the same paper is seen
-   through one scan's left half and the other's right half, so comparing
+1. **Sensor step.** The scanner's left and right sensor halves are out of
+   register at the artifact column: everything to the right sits a few rows
+   lower (or higher), and about a pixel further right (or left). Neither is a
+   constant — vertically +4 to +8px at 600dpi and -10 to +12px at 1200dpi so
+   far, horizontally +0.6 to +1.4px at 600dpi and -4.8 to +2.7px at 1200dpi,
+   varying from scan to scan — so every scan is measured and corrected by
+   moving the right side by whole rows and columns (no resampling). The first
+   vertical estimate comes from each scan alone (or the profile default), the
+   first horizontal one is 0. The real measurement comes after alignment,
+   where the two scans overlap: next to each artifact line, the same paper is
+   seen through one scan's left half and the other's right half, so comparing
    column bands across a line gives that scan's step directly — pencil grain
    is enough detail, and page tilt cancels out. If the whole-pixel steps
    change, both scans are corrected and aligned again (at most three passes).
    Only when neither scan has detail near the line is the profile default
-   used, with a warning.
+   used, with a warning. (A step to the left widens the patched band by that
+   many columns.)
 2. **Alignment.** Scan 2 is warped onto scan 1 with an ORB + RANSAC homography,
-   then moved by a sub-pixel amount so the patch sits evenly across both blend
-   zones (the whole-page fit can be ~0.3px off at the seam; scan 1 keeps
-   whole-pixel corrections only, so its two halves can still differ by up to
-   half a pixel, which the patch splits).
+   then moved by a sub-pixel amount (up/down and left/right) so the patch sits
+   evenly across both blend zones (the whole-page fit can be ~0.3px off at
+   the seam; scan 1 keeps whole-pixel corrections only, so its two halves can
+   still differ by up to half a pixel each way, which the patch splits).
    The known column of scan 2's own artifact is pushed through that homography
    to make sure it landed clear of the patch; on top of scan 1's line it is an
    error (the patch would copy the artifact back in), inside the blend margin a
@@ -116,9 +119,10 @@ real size instead of assuming 72dpi.
    columns either side of the line.
 4. **Feather blend.** The patch replaces the artifact columns with a linear
    alpha ramp over `--feather` px on each side.
-5. **Seam check.** How far the patch sits from scan 1 in each blend zone is
-   measured on the finished stitch and reported (typically under 0.3px); over
-   1px (at 600dpi) is a warning that the seam may look soft.
+5. **Seam check.** How far the patch sits from scan 1 in each blend zone
+   (both directions combined) is measured on the finished stitch and
+   reported (typically under 0.3px at 600dpi); over 1px (at 600dpi) is a
+   warning that the seam may look soft.
 
 The pipeline is deterministic, so a saved output is a valid regression
 baseline (`cmp`).
@@ -135,7 +139,7 @@ baseline (`cmp`).
   profile default step is used then (and there is little to misalign).
 - A bound book's page flexes when moved: the seam check may then show a
   residual that varies down the page.
-- Memory: about 2.7 GB peak for a 1200dpi letter-size pair (143 MP), 0.7 GB at 600dpi.
+- Memory: about 2.8 GB peak for a 1200dpi letter-size pair (143 MP), 0.7 GB at 600dpi.
 
 ## License
 
