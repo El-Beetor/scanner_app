@@ -81,7 +81,7 @@ real size instead of assuming 72dpi.
 | `--dpi N` | from file header | Which calibration profile to use. An explicit value wins over a wrong header (edited files often say 72dpi); the scan's pixel width must match the profile either way |
 | `--rotate-deg {0,180}` | `0` | `180` for the legacy flip-the-page method |
 | `--feather N` | `40` | Blend ramp width in px on each side of the patch |
-| `--vertical-offset N` | measured | Force the sensor-step correction for both scans instead of measuring it (`0` = none) |
+| `--vertical-offset N` | measured | Force the sensor-step correction for both scans instead of measuring it (`0` = none); the seam check still reports the result |
 | `--calibrate` | | Detect the line on `scan1` and save the profile for this DPI, then exit |
 | `--force` | | With `--calibrate`: accept a detected line far from the saved one |
 | `--debug` | | Save `debug_01…05_{full,seam}.jpg` next to the output, one per pipeline step |
@@ -91,16 +91,23 @@ real size instead of assuming 72dpi.
 
 1. **Vertical sensor step.** The scanner's left and right sensor halves are
    vertically out of register at the artifact column: everything to the right
-   sits a few rows higher or lower. This is *not* a constant — at 600dpi it is
-   reliably +5px, at 1200dpi it changes from scan to scan (−9 to +2 measured on
-   the same page minutes apart). So each scan is measured individually:
-   both sides of the line are collapsed to a 1-D horizontal-edge profile,
-   cross-correlated over ±40 rows, and page skew is cancelled by subtracting
-   the same measurement taken on one side only. Both scans are then corrected
-   with a whole-row shift (no resampling). If a scan has too little — or too
-   repetitive — horizontal detail near the line to measure, the profile's
-   default is used and a warning is reported.
-2. **Alignment.** Scan 2 is warped onto scan 1 with an ORB + RANSAC homography.
+   sits a few rows lower (or higher). This is *not* a constant — +4 to +8px at
+   600dpi and -10 to +12px at 1200dpi so far, varying from scan to scan — so
+   every scan is measured and corrected with a whole-row shift (no
+   resampling). The first estimate comes from each scan alone (or the
+   profile default). The real measurement comes after alignment, where the
+   two scans overlap: next to each artifact line, the same paper is seen
+   through one scan's left half and the other's right half, so comparing
+   column bands across a line gives that scan's step directly — pencil grain
+   is enough detail, and page tilt cancels out. If the whole-pixel steps
+   change, both scans are corrected and aligned again (at most three passes).
+   Only when neither scan has detail near the line is the profile default
+   used, with a warning.
+2. **Alignment.** Scan 2 is warped onto scan 1 with an ORB + RANSAC homography,
+   then moved by a sub-pixel amount so the patch sits evenly across both blend
+   zones (the whole-page fit can be ~0.3px off at the seam; scan 1 keeps
+   whole-pixel corrections only, so its two halves can still differ by up to
+   half a pixel, which the patch splits).
    The known column of scan 2's own artifact is pushed through that homography
    to make sure it landed clear of the patch; on top of scan 1's line it is an
    error (the patch would copy the artifact back in), inside the blend margin a
@@ -109,6 +116,9 @@ real size instead of assuming 72dpi.
    columns either side of the line.
 4. **Feather blend.** The patch replaces the artifact columns with a linear
    alpha ramp over `--feather` px on each side.
+5. **Seam check.** How far the patch sits from scan 1 in each blend zone is
+   measured on the finished stitch and reported (typically under 0.3px); over
+   1px (at 600dpi) is a warning that the seam may look soft.
 
 The pipeline is deterministic, so a saved output is a valid regression
 baseline (`cmp`).
@@ -121,9 +131,11 @@ baseline (`cmp`).
   lines to change.
 - Rotations of 90°/270° are not supported: scan 2's artifact would become a
   horizontal band no column patch can avoid.
-- Nearly blank pages, ruled paper and coarse halftones near the line can
-  defeat the per-scan step measurement; the profile default is used then.
-- Memory: about 2.4 GB peak for a 1200dpi letter-size pair (143 MP).
+- A page that is blank right next to the line can't be measured; the
+  profile default step is used then (and there is little to misalign).
+- A bound book's page flexes when moved: the seam check may then show a
+  residual that varies down the page.
+- Memory: about 2.7 GB peak for a 1200dpi letter-size pair (143 MP), 0.7 GB at 600dpi.
 
 ## License
 

@@ -7,18 +7,24 @@ stitching two scans of the same page taken with a small horizontal shift, so
 the columns lost to the artifact in scan 1 are clean in scan 2.
 
 Pipeline (see run_pipeline):
-  1. In each scan, measure the vertical step between the scanner's left and
-     right sensor halves and shift everything right of the artifact column to
-     undo it. The step is not a constant — at 1200dpi it changes from scan to
-     scan — so it is measured per scan (measure_vertical_offset).
-  2. Align scan 2 onto scan 1 (ORB features + RANSAC homography).
+  1. Correct each scan for the vertical step between the scanner's left and
+     right sensor halves, by shifting everything right of the artifact column
+     by whole rows. The step is not a constant (+4..+8px at 600dpi, -10..+12px
+     at 1200dpi so far), so it is measured for every scan: first from the scan
+     alone, then — after step 2 — where the two scans overlap
+     (measure_seam), re-correcting and re-aligning until the whole-pixel
+     steps settle.
+  2. Align scan 2 onto scan 1 (ORB features + RANSAC homography), then nudge
+     scan 2 by a sub-pixel amount so the patch sits evenly across both blend
+     zones (seam_shift).
   3. Match the patch's brightness/contrast to the surrounding columns.
-  4. Feather-blend the patch over the artifact columns.
+  4. Feather-blend the patch over the artifact columns, and report how far the
+     patch sits from scan 1 in each blend zone (the seam check).
 
 The artifact column is a hardware constant for a given DPI: calibrate once per
 DPI (--calibrate) and it is stored in scanner_config.json next to this script.
-The profile also stores a default vertical offset, used only for scans too
-blank near the line to measure.
+The profile also stores a default vertical offset, used only when neither scan
+has enough detail near the line to measure.
 
 Usage:
     # One-time per DPI: detect the line (use a scan of a mostly blank page)
@@ -35,7 +41,8 @@ Usage:
       --rotate-deg {0,180}          180 for the legacy flip-the-page method (default 0)
       --feather N                   blend-feather width in px (default 40)
       --vertical-offset N           force this vertical offset (px) for both scans
-                                    instead of measuring it (0 = no correction)
+                                    instead of measuring it (0 = no correction);
+                                    the seam check still reports the result
       --calibrate                   detect line + save config for this DPI, then exit
       --force                       with --calibrate: accept a detected line far from
                                     the saved one (scanner or scan area changed)
@@ -400,6 +407,190 @@ def resolve_vertical_offset(img, forced, profile, x_start, x_end, label, log=pri
     return default
 
 
+# ── Step measurement where the two scans overlap, and the seam check ────────────
+# Near the seam, scan 1 and the aligned scan 2 show the same paper, in places
+# through different sensor halves. Comparing column bands that differ in one
+# scan's half gives that scan's step directly: pencil grain is enough, page
+# tilt cancels (both scans see the same page), and the same numbers say how
+# well the patch sits in the blend zones. Sizes are for 600dpi and scale with DPI.
+
+SEAM_WINDOW_ROWS = 600     # rows per measurement window (one inch)
+SEAM_LINE_MARGIN = 8       # columns skipped beside an artifact line (colour fringe, JPEG ringing)
+SEAM_BAND_WIDTH = 40       # columns per measuring band
+SEAM_SEARCH = 16           # largest step error searched for, in rows
+SEAM_MIN_TEXTURE = 1.0     # band-passed grain a window needs (blank paper measures ~0.2)
+SEAM_MIN_PEAK = 0.4        # normalised correlation a window needs ...
+SEAM_MIN_MARGIN = 0.05     # ... and its lead over the runner-up shift
+SEAM_MAX_SPREAD = 0.5      # windows must agree this closely (median absolute deviation)
+SEAM_MIN_WINDOWS = 3       # windows needed for a measurement
+SEAM_WARN = 1.0            # blend-zone mismatch worth a warning
+STEP_PASSES = 3            # most correct-align-measure passes per stitch
+
+
+def _seam_bandpass(gray, k):
+    """Vertical detail at pencil-grain scale. Anything constant down a column
+    (an artifact line and its fringe) and slow shading drop out."""
+    g = gray.astype(np.float32)
+    fine = cv2.GaussianBlur(g, (0, 0), sigmaX=k, sigmaY=k)
+    cv2.GaussianBlur(g, (0, 0), dst=g, sigmaX=k, sigmaY=4 * k)     # coarse, in place
+    return np.subtract(fine, g, out=fine)
+
+
+def _strip_shift(a, b, search):
+    """Rows by which strip b sits lower than strip a (sub-pixel), the normalised
+    correlation there and its lead over the best shift >2 rows away; None if
+    the best shift is at the edge of the search. b has `search` extra rows
+    above and below a."""
+    h = a.shape[0]
+    a = a - a.mean(axis=0)
+    na = np.sqrt((a * a).sum())
+    scores = np.empty(2 * search + 1)
+    for i in range(2 * search + 1):
+        bb = b[i:i + h]
+        bb = bb - bb.mean(axis=0)
+        scores[i] = (a * bb).sum() / (na * np.sqrt((bb * bb).sum()) + 1e-9)
+    i = int(np.argmax(scores))
+    if i in (0, 2 * search):
+        return None
+    y0, y1, y2 = scores[i - 1], scores[i], scores[i + 1]
+    den = y0 - 2 * y1 + y2
+    d = i - search + (float(np.clip((y0 - y2) / (2 * den), -0.5, 0.5)) if den else 0.0)
+    runner = scores[np.abs(np.arange(2 * search + 1) - i) > 2].max()
+    return d, float(y1), float(y1 - runner)
+
+
+def _robust(values, scale):
+    """Median of per-window values, or None if too few windows or they disagree."""
+    if len(values) < SEAM_MIN_WINDOWS:
+        return None
+    v = np.asarray(values)
+    med = float(np.median(v))
+    spread = float(np.median(np.abs(v - med)))
+    if spread > SEAM_MAX_SPREAD * scale:
+        return None
+    return {"value": med, "n": len(v), "spread": spread}
+
+
+def measure_seam(base, warped, line1, line2, H, scale=1.0):
+    """
+    Measure, one inch of rows at a time, how many rows aligned scan 2 (`warped`)
+    sits below scan 1 (`base`) in three column bands: the two blend zones either
+    side of scan 1's line, and a band beyond scan 2's own line (`line2`, in scan
+    2's frame, mapped through H) on the far side.
+
+    Adjacent bands are separated by one artifact line, so they see the page
+    through the same sensor halves except for that one scan's: their difference
+    is that scan's remaining step, while the alignment's own error (common to
+    both) cancels. Crossing scan 1's line left to right, the difference is
+    -e1; crossing scan 2's, +e2 — also after a 180-degree flip, where the
+    stepped side and the step's sign both reverse.
+
+    Returns {"e1", "e2", "zone_left", "zone_right"}, each {"value", "n",
+    "spread"} or None when too few windows had detail. e1/e2 are what is still
+    left after the correction already applied: true step = applied + e. The
+    zones are how far scan 2 sits below scan 1 in each blend zone, as stitched.
+    """
+    h, w = base.shape[:2]
+    a0, a1 = line1
+    m = int(round(SEAM_LINE_MARGIN * scale))
+    bw = int(round(SEAM_BAND_WIDTH * scale))
+    search = int(round(SEAM_SEARCH * scale))
+    rows = int(round(SEAM_WINDOW_ROWS * scale))
+    min_band = max(4, int(round(8 * scale)))
+
+    # Scan 2's line, sampled down its length and mapped into scan 1's frame
+    ys = np.arange(0, h, 20, dtype=np.float64)
+    pts = np.array([[x, y] for x in (line2[0] - 0.5, line2[1] + 0.5) for y in ys])
+    mapped = cv2.perspectiveTransform(pts.reshape(-1, 1, 2), H)[:, 0, :]
+    c0 = max(0, min(a0, int(np.floor(mapped[:, 0].min()))) - bw - 2 * m - 4)
+    c1 = min(w, max(a1, int(np.ceil(mapped[:, 0].max()))) + bw + 2 * m + 5)
+    g1 = _seam_bandpass(cv2.cvtColor(base[:, c0:c1], cv2.COLOR_BGR2GRAY), scale)
+    g2 = _seam_bandpass(cv2.cvtColor(warped[:, c0:c1], cv2.COLOR_BGR2GRAY), scale)
+
+    def band_dy(x0, x1, y0):
+        if x1 - x0 < min_band or x0 < c0 or x1 > c1:
+            return None
+        sa = g1[y0:y0 + rows, x0 - c0:x1 - c0]
+        sb = g2[y0 - search:y0 + rows + search, x0 - c0:x1 - c0]
+        if min(sa.std(), sb[search:search + rows].std()) < SEAM_MIN_TEXTURE:
+            return None
+        r = _strip_shift(sa, sb, search)
+        if r is None or r[1] < SEAM_MIN_PEAK or r[2] < SEAM_MIN_MARGIN:
+            return None
+        return r[0]
+
+    e1s, e2s, zls, zrs = [], [], [], []
+    for y0 in range(search, h - search - rows + 1, rows // 2):
+        near = (mapped[:, 1] >= y0 - 20) & (mapped[:, 1] <= y0 + rows + 20)
+        if not near.any():
+            continue
+        b0, b1 = int(np.floor(mapped[near, 0].min())), int(np.ceil(mapped[near, 0].max()))
+        if b1 < a0:                    # scan 2's line left of scan 1's: far | zl | zr
+            far = band_dy(b0 - m - bw, b0 - m, y0)
+            zl = band_dy(max(b1 + 1 + m, a0 - bw), a0 - m, y0)
+            zr = band_dy(a1 + 1 + m, a1 + 1 + bw, y0)
+            if far is not None and zl is not None:
+                e2s.append(zl - far)
+        elif b0 > a1:                  # right of it: zl | zr | far
+            zl = band_dy(a0 - bw, a0 - m, y0)
+            zr = band_dy(a1 + 1 + m, min(b0 - m, a1 + 1 + bw), y0)
+            far = band_dy(b1 + 1 + m, b1 + 1 + m + bw, y0)
+            if zr is not None and far is not None:
+                e2s.append(far - zr)
+        else:                          # lines overlap here: nothing to compare
+            continue
+        if zl is not None and zr is not None:
+            e1s.append(zl - zr)
+        if zl is not None:
+            zls.append(zl)
+        if zr is not None:
+            zrs.append(zr)
+
+    return {"e1": _robust(e1s, scale), "e2": _robust(e2s, scale),
+            "zone_left": _robust(zls, scale), "zone_right": _robust(zrs, scale)}
+
+
+def seam_shift(meas, scale=1.0):
+    """Rows to move aligned scan 2 up (negative: down) so its remaining offset is
+    split evenly between the two blend zones. The patch is one rigid piece of
+    scan 2, while scan 1's halves can still differ by its sub-pixel step
+    residual, so the patch can meet both halves only halfway. Returns 0 when
+    nothing was measured, or when the offset is too large to be an alignment
+    nudge (then the seam check reports it)."""
+    zones = [meas[z]["value"] for z in ("zone_left", "zone_right") if meas[z]]
+    if not zones:
+        return 0.0
+    shift = (min(zones) + max(zones)) / 2
+    return shift if 0.05 <= abs(shift) <= 3 * scale else 0.0
+
+
+def _seam_worst(meas):
+    zones = [abs(meas[z]["value"]) for z in ("zone_left", "zone_right") if meas[z]]
+    return max(zones) if zones else None
+
+
+def initial_step(img, profile, x_start, x_end, label, log=print):
+    """First estimate of one scan's step, before the two scans are compared:
+    its own measurement if confident, else the profile default. Returns
+    (offset, source) where source is "single-scan" or "profile default"."""
+    measured, conf = measure_vertical_offset(img, x_start, x_end)
+    if conf >= OFFSET_CONFIDENCE:
+        log(f"  {label}: {measured:+d}px from this scan alone (confidence {conf:.2f})")
+        return measured, "single-scan"
+    default = profile.get("vertical_offset", 0)
+    log(f"  {label}: too little detail to measure from this scan alone (confidence "
+        f"{conf:.2f}) — starting from the profile default {default:+d}px")
+    return default, "profile default"
+
+
+def _dpi_scale(dpi):
+    """Pixel sizes in this file are for 600dpi; this scales them to `dpi`."""
+    try:
+        return max(0.25, float(dpi) / 600.0)
+    except (TypeError, ValueError):
+        return 1.0
+
+
 # ── Pipeline stages ───────────────────────────────────────────────────────────
 
 def apply_vertical_offset(img, x_split, offset):
@@ -676,44 +867,119 @@ def run_pipeline(image1, image2, output, dpi=None, vertical_offset=None, feather
             "both scans must use the same DPI and scan area")
 
     # The scanner's left/right sensor halves are vertically out of step, and the
-    # step differs from scan to scan, so each scan is measured and corrected on
-    # its own, in its native frame (the line sits at x_start in both). Scan 2
-    # matters too: the patch comes from its right half, and an uncorrected step
-    # there makes the homography split the difference.
-    _log("Measuring vertical sensor step in each scan...")
-    v1 = resolve_vertical_offset(img1, vertical_offset, profile, x_start, x_end, "scan 1", _log)
-    v2 = resolve_vertical_offset(img2, vertical_offset, profile, x_start, x_end, "scan 2", _log)
-    img1_corrected = apply_vertical_offset(img1, x_start, v1)
-    img2_corrected = apply_vertical_offset(img2, x_start, v2)
-    del img2                                        # ~0.4 GB at 1200dpi
-
-    if rotate_deg == 180:                           # legacy flip-the-page workflow
-        img2_corrected = cv2.rotate(img2_corrected, cv2.ROTATE_180)
-        w = img1.shape[1]
-        line2 = (w - 1 - x_end, w - 1 - x_start)    # scan 2's line column after the flip
+    # step differs from scan to scan. Each scan is corrected on its own, in its
+    # native frame (the line sits at x_start in both), by shifting whole rows —
+    # no resampling. The first estimate comes from each scan alone (or the
+    # profile default); then the step is measured where the two scans overlap,
+    # and if that calls for other whole-pixel steps the pair is corrected and
+    # aligned again. Scan 2 matters too: the patch comes from it, and an
+    # uncorrected step makes the homography split the difference.
+    forced = vertical_offset is not None
+    _log("Estimating the vertical sensor step in each scan...")
+    if forced:
+        _log(f"  forced to {vertical_offset:+d}px for both scans")
+        steps, sources = (vertical_offset, vertical_offset), ["forced", "forced"]
     else:
-        line2 = (x_start, x_end)
+        (v1, src1), (v2, src2) = (initial_step(img1, profile, x_start, x_end, "scan 1", _log),
+                                  initial_step(img2, profile, x_start, x_end, "scan 2", _log))
+        steps, sources = (v1, v2), [src1, src2]
 
-    _log("Aligning image2 onto image1's frame...")
-    warped2, H = align_to_base(img1_corrected, img2_corrected, log=_log)
-    del img2_corrected
+    h, w = img1.shape[:2]
+    line2 = (w - 1 - x_end, w - 1 - x_start) if rotate_deg == 180 else (x_start, x_end)
+    scale = _dpi_scale(dpi)
+    img2_cache = [img2]          # the first pass takes it and frees it; a second pass reloads
+    del img2
+
+    def stitch_pass(v1, v2):
+        img2 = img2_cache.pop() if img2_cache else load_image(image2)
+        img2c = apply_vertical_offset(img2, x_start, v2)
+        del img2                                    # ~0.4 GB at 1200dpi
+        if rotate_deg == 180:                       # legacy flip-the-page workflow
+            img2c = cv2.rotate(img2c, cv2.ROTATE_180)
+        img1c = apply_vertical_offset(img1, x_start, v1)
+        _log(f"Aligning image2 onto image1's frame (steps {v1:+d}/{v2:+d}px)...")
+        warped, H = align_to_base(img1c, img2c, log=_log)
+        return img1c, img2c, warped, H, measure_seam(img1c, warped, (x_start, x_end),
+                                                     line2, H, scale)
+
+    img1_corrected, img2c, warped2, H, meas = stitch_pass(*steps)
+    measured = None
+    if not forced:
+        # Each pass measures what is left of each step; a pass that starts far off
+        # aligns the halves as a compromise, so the reading sharpens as the
+        # corrections converge. Stop when the whole-pixel steps stop changing.
+        tried = {steps}
+        for attempt in range(STEP_PASSES):
+            measured = [steps[0] + meas["e1"]["value"] if meas["e1"] else None,
+                        steps[1] + meas["e2"]["value"] if meas["e2"] else None]
+            _log("  measured where the scans overlap: " + ", ".join(
+                f"{label} {measured[i]:+.2f}px ({meas[key]['n']} row windows, spread "
+                f"{meas[key]['spread']:.2f}px)" if meas[key] else f"{label} too little detail"
+                for i, key, label in ((0, "e1", "scan 1"), (1, "e2", "scan 2"))))
+            for i in (0, 1):
+                if measured[i] is not None:
+                    sources[i] = "overlap"
+            better = tuple(int(round(t)) if t is not None else v for t, v in zip(measured, steps))
+            if better in tried or attempt == STEP_PASSES - 1:
+                break
+            tried.add(better)
+            steps = better
+            del img1_corrected, img2c, warped2
+            img1_corrected, img2c, warped2, H, meas = stitch_pass(*steps)
+        for i, label in ((0, "scan 1"), (1, "scan 2")):
+            if sources[i] == "profile default":
+                _log(f"  WARNING: {label}: could not measure the vertical sensor step (too little "
+                     f"detail near the line, alone or where the scans overlap) — used the profile "
+                     f"default {steps[i]:+d}px; check the seam")
+
+    # The patch is one rigid piece of scan 2: nudge it (sub-pixel, scan 2 only —
+    # it is resampled by the alignment anyway) so it sits evenly across both
+    # blend zones rather than where the whole-page fit happened to put it.
+    shift = seam_shift(meas, scale)
+    if shift:
+        _log(f"  aligning the patch: scan 2 moved {abs(shift):.2f}px "
+             f"{'up' if shift > 0 else 'down'} to sit evenly across both blend zones")
+        H = np.array([[1, 0, 0], [0, 1, -shift], [0, 0, 1]]) @ H
+        del warped2                                 # ~0.4 GB at 1200dpi: don't hold two
+        warped2 = cv2.warpPerspective(img2c, H, (w, h))
+        meas = measure_seam(img1_corrected, warped2, (x_start, x_end), line2, H, scale)
+    del img2c
+    if not debug:
+        del img1                                    # no more passes: free it for the blend (~0.4 GB at 1200dpi)
+    v1, v2 = steps
 
     # See where the alignment put scan 2's own artifact line. On top of scan 1's
     # line the patch would copy the artifact straight back in; inside the blend
     # margin a faint trace can survive.
-    l2_start, l2_end = warped_line_columns(H, line2[0], line2[1], img1.shape[0])
+    l2_start, l2_end = warped_line_columns(H, line2[0], line2[1], h)
     patch_lo, patch_hi = x_start - feather, x_end + feather
     if l2_end >= x_start and l2_start <= x_end:
         raise PipelineError(
             f"scan 2's own artifact line lands at columns {l2_start}-{l2_end}, on top of "
             f"scan 1's ({x_start}-{x_end}) — the patch would copy the artifact back in. "
             "Shift scan 2 further sideways and rescan")
-    if l2_end >= patch_lo and l2_start <= patch_hi:
+    if l2_end > patch_lo and l2_start < patch_hi:     # the outermost columns have patch weight 0
         _log(f"  WARNING: scan 2's artifact line lands at columns {l2_start}-{l2_end}, inside "
              f"the blend margin ({patch_lo}-{patch_hi}) — a faint trace may remain; shift "
              "scan 2 further next time")
     else:
         _log(f"  scan 2's own line lands at columns {l2_start}-{l2_end} (clear of the patch window)")
+
+    # Seam check: how far the patch sits from scan 1 in each blend zone, as built
+    zones = {side: meas[f"zone_{side}"]["value"] if meas[f"zone_{side}"] else None
+             for side in ("left", "right")}
+    worst = _seam_worst(meas)
+    if worst is None:
+        _log("Seam check: too little detail at the seam to measure")
+    else:
+        _log("Seam check: patch off by " + ", ".join(
+            f"{abs(v):.2f}px {side}" for side, v in zones.items() if v is not None)
+            + f" (steps {v1:+d}/{v2:+d}px)")
+        if worst > SEAM_WARN * scale:
+            _log(f"  WARNING: seam check: the patch sits {worst:.1f}px off scan 1 in a blend "
+                 "zone, so the seam may look soft there"
+                 + (" — the forced step looks wrong" if forced else
+                    " — the page may have moved or flexed between the scans"))
 
     _log("Matching local tone of patch to surrounding image...")
     warped2_toned = match_local_tone(img1_corrected, warped2, x_start, x_end)
@@ -739,7 +1005,10 @@ def run_pipeline(image1, image2, output, dpi=None, vertical_offset=None, feather
         ], log=_log)
 
     return {"output": output, "dpi": dpi, "line": (x_start, x_end),
-            "vertical_offset": v1, "vertical_offset_scan2": v2, "warnings": warnings}
+            "vertical_offset": v1, "vertical_offset_scan2": v2,
+            "step_source": tuple(sources), "step_measured": measured and tuple(measured),
+            "seam_check": None if worst is None else dict(zones, worst=worst),
+            "warnings": warnings}
 
 
 def main():

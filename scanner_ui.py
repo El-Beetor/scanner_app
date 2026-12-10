@@ -304,6 +304,9 @@ class App(TkinterDnD.Tk):
                                          overwrite=overwrite, log=self._log)
             steps = (f"step: scan 1 {info['vertical_offset']:+d}px, "
                      f"scan 2 {info['vertical_offset_scan2']:+d}px")
+            seam = info.get("seam_check")
+            if seam:
+                steps += f"  —  seam within {seam['worst']:.1f}px"
             name = os.path.basename(info["output"])
             if info["warnings"]:
                 self._set_status(f"Done with warnings  ⚠  {name}  —  {steps}",
