@@ -108,12 +108,54 @@ class DropZone(tk.Frame):
                                     font=("Helvetica", 10), width=THUMB_W - 20)
 
 
+# ── "Already exists" dialog ──────────────────────────────────────────────────
+def ask_replace(parent, path):
+    """Finder-style choice for an output file that already exists. Returns
+    "keep" (save the new stitch next to it as name_2.png), "replace", or None."""
+    name = os.path.basename(path)
+    alt = os.path.basename(pipeline.next_free_path(path))
+    win = tk.Toplevel(parent)
+    win.title("File already exists")
+    win.configure(bg=BG)
+    win.resizable(False, False)
+    win.transient(parent)
+    tk.Label(win, text=f"\u201c{name}\u201d already exists.", bg=BG, fg=TEXT,
+             font=("Helvetica", 13, "bold")).pack(padx=24, pady=(20, 6), anchor="w")
+    tk.Label(win, text=f"Keep Both saves the new stitch as \u201c{alt}\u201d.\n"
+                       "Replace overwrites the existing file.",
+             bg=BG, fg=SUBTEXT, font=("Helvetica", 11), justify="left").pack(padx=24, anchor="w")
+    choice = {"value": None}
+
+    def done(value):
+        choice["value"] = value
+        win.destroy()
+
+    row = tk.Frame(win, bg=BG)
+    row.pack(padx=24, pady=(16, 20), anchor="e")
+    ttk.Button(row, text="Cancel", command=lambda: done(None)).pack(side="left", padx=(0, 8))
+    ttk.Button(row, text="Replace", command=lambda: done("replace")).pack(side="left", padx=(0, 8))
+    keep = ttk.Button(row, text="Keep Both", default="active", command=lambda: done("keep"))
+    keep.pack(side="left")
+    win.bind("<Return>", lambda e: done("keep"))
+    win.bind("<Escape>", lambda e: done(None))
+    win.protocol("WM_DELETE_WINDOW", lambda: done(None))
+    win.update_idletasks()
+    x = parent.winfo_rootx() + (parent.winfo_width() - win.winfo_width()) // 2
+    y = parent.winfo_rooty() + (parent.winfo_height() - win.winfo_height()) // 3
+    win.geometry(f"+{max(0, x)}+{max(0, y)}")
+    win.grab_set()
+    keep.focus_set()
+    parent.wait_window(win)
+    return choice["value"]
+
+
 # ── Main app ──────────────────────────────────────────────────────────────────
 class App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
         self.title("Scanner Line Fix")
         self.configure(bg=BG)
+        self._replace_ok = None          # an existing file the save panel already confirmed
         self.resizable(False, False)
         self._build()
         self.update_idletasks()
@@ -181,7 +223,7 @@ class App(TkinterDnD.Tk):
     def _on_img1(self, path):
         base = os.path.splitext(os.path.basename(path))[0]
         default_out = os.path.join(os.path.dirname(path), f"{base}_stitched.png")
-        self.out_var.set(default_out)
+        self.out_var.set(pipeline.next_free_path(default_out))   # never an existing file
         self._select_dpi_for(path)
         self._check_pair_dpi()
 
@@ -220,24 +262,46 @@ class App(TkinterDnD.Tk):
             filetypes=[("PNG", "*.png"), ("JPEG", "*.jpg"), ("All", "*.*")])
         if p:
             self.out_var.set(p)
+            # The macOS save panel has already asked whether to replace an existing file.
+            self._replace_ok = os.path.abspath(p) if os.path.exists(p) else None
 
     def _run(self):
         if not self.z1.path or not self.z2.path:
             messagebox.showwarning("Missing images",
                                    "Drop both Scan 1 and Scan 2 before running.")
             return
+        try:
+            output = pipeline.resolve_output_path(self.out_var.get(), self.z1.path,
+                                                  log=lambda msg: None)
+        except pipeline.PipelineError as e:
+            messagebox.showerror("Can't save there", str(e))
+            return
+        overwrite = False
+        if os.path.exists(output):
+            if os.path.abspath(output) == self._replace_ok:
+                overwrite = True                   # confirmed once, for the file that was there
+                self._replace_ok = None
+            else:
+                choice = ask_replace(self, output)
+                if choice is None:
+                    return
+                if choice == "replace":
+                    overwrite = True
+                else:
+                    output = pipeline.next_free_path(output)
+        self.out_var.set(output)
         self.run_btn.config(state="disabled")
         self.bar.start(10)
         threading.Thread(target=self._pipeline,
-                         args=(self.z1.path, self.z2.path,
-                               self.out_var.get(), self.dpi_var.get()),
+                         args=(self.z1.path, self.z2.path, output,
+                               self.dpi_var.get(), overwrite),
                          daemon=True).start()
 
     # ── Pipeline (runs in background thread) ─────────────────────────────────
-    def _pipeline(self, img1_path, img2_path, output, dpi_str):
+    def _pipeline(self, img1_path, img2_path, output, dpi_str, overwrite):
         try:
-            info = pipeline.run_pipeline(img1_path, img2_path, output,
-                                         dpi=dpi_str, log=self._log)
+            info = pipeline.run_pipeline(img1_path, img2_path, output, dpi=dpi_str,
+                                         overwrite=overwrite, log=self._log)
             steps = (f"step: scan 1 {info['vertical_offset']:+d}px, "
                      f"scan 2 {info['vertical_offset_scan2']:+d}px")
             name = os.path.basename(info["output"])

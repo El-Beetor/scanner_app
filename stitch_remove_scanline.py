@@ -40,11 +40,14 @@ Usage:
       --force                       with --calibrate: accept a detected line far from
                                     the saved one (scanner or scan area changed)
       --debug                       save per-step debug images next to the output
+      --overwrite                   replace the output file if it exists (default:
+                                    keep it and save as name_2.png, name_3.png, ...)
 """
 
 import argparse
 import json
 import os
+import re
 import struct
 import sys
 import zlib
@@ -172,6 +175,21 @@ def resolve_output_path(output, image1, log=print):
     if not os.path.isdir(folder):
         raise PipelineError(f"the output folder does not exist: {folder}")
     return out
+
+
+def next_free_path(path):
+    """`path` if nothing is there yet, else the first free 'name_2.ext',
+    'name_3.ext', ... — continuing an existing '_N' series instead of nesting it."""
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    m = re.fullmatch(r"(.*)_(\d{1,3})", root)
+    base, n = (m.group(1), int(m.group(2))) if m else (root, 1)
+    while True:
+        n += 1
+        candidate = f"{base}_{n}{ext}"
+        if not os.path.exists(candidate):
+            return candidate
 
 
 def _png_phys_chunk(dpi):
@@ -576,19 +594,27 @@ def calibrate(image1, dpi=None, vertical_offset=None, force=False,
 
 
 def run_pipeline(image1, image2, output, dpi=None, vertical_offset=None, feather=40,
-                 rotate_deg=0, debug=False, config_path=CONFIG_PATH, log=print):
+                 rotate_deg=0, debug=False, overwrite=False, config_path=CONFIG_PATH,
+                 log=print):
     """
     Stitch image2's clean columns over image1's artifact line and write `output`.
 
     output:          file to write; a folder or a name without an extension is
                      accepted (see resolve_output_path) — the result's "output"
                      says where it was actually saved
+    overwrite:       replace `output` if it exists; by default an existing file
+                     is kept and the result saved as 'name_2.png' (next_free_path)
     dpi:             profile to use (int/str); read from image1's header if None
     vertical_offset: override the profile's saved sensor offset (px)
     log:             callable receiving one status line at a time
     Returns a dict describing what was used. Raises PipelineError on failure.
     """
     output = resolve_output_path(output, image1, log)
+    if not overwrite and os.path.exists(output):    # never replace a finished stitch silently
+        free = next_free_path(output)
+        log(f"  {os.path.basename(output)} already exists — keeping it and saving as "
+            f"{os.path.basename(free)}")
+        output = free
     img1 = load_image(image1)
     cfg = load_config(config_path)
     dpi = resolve_dpi(dpi, image1, log)
@@ -716,6 +742,9 @@ def main():
                     help="with --calibrate: accept a detected line far from the saved one")
     ap.add_argument("--debug", action="store_true",
                     help="save per-step debug images next to the output")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="replace the output file if it exists (default: keep it and save "
+                         "as name_2.png, name_3.png, ...)")
     args = ap.parse_args()
 
     try:
@@ -727,7 +756,8 @@ def main():
             ap.error("image2 is required for normal (non-calibrate) use")
         run_pipeline(args.image1, args.image2, args.output,
                      dpi=args.dpi, vertical_offset=args.vertical_offset,
-                     feather=args.feather, rotate_deg=args.rotate_deg, debug=args.debug)
+                     feather=args.feather, rotate_deg=args.rotate_deg, debug=args.debug,
+                     overwrite=args.overwrite)
     except PipelineError as e:
         sys.exit(f"ERROR: {e}")
 

@@ -63,7 +63,12 @@ python3 scanner_ui.py
 
 Drop the two scans, check the DPI it picked up from the file (JFIF or EXIF in a
 JPEG, the resolution tag in a TIFF or PNG), click Run. The
-output name defaults to `<scan1>_stitched.png` next to scan 1.
+output name defaults to `<scan1>_stitched.png` next to scan 1 (`_2`, `_3`, ...
+if that is taken).
+
+An existing file is never replaced silently: the app asks **Keep Both** (save
+the new stitch as `name_2.png`) or **Replace**; the command line keeps the old
+file and saves as `name_2.png` unless you pass `--overwrite`.
 
 Output is PNG by default — lossless, so the stitch adds no compression
 artifacts on top of the scanner's JPEG. The scan's DPI is stored in the file
@@ -80,6 +85,7 @@ real size instead of assuming 72dpi.
 | `--calibrate` | | Detect the line on `scan1` and save the profile for this DPI, then exit |
 | `--force` | | With `--calibrate`: accept a detected line far from the saved one |
 | `--debug` | | Save `debug_01…05_{full,seam}.jpg` next to the output, one per pipeline step |
+| `--overwrite` | | Replace the output file if it exists (default: keep it, save as `name_2.png`) |
 
 ## What it does
 
